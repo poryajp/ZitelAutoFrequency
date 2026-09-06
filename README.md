@@ -30,22 +30,52 @@ which was written in C#/.NET. See [Credits](#credits).
 The login flow, command codes, frequency parsing and selection logic all follow
 the original.
 
+There are two clients in this repository: a command-line tool and an Android
+app. Both talk to the same modem API and measure speed the same way.
+
 ## Install
 
-Grab a binary from the [releases page](../../releases):
+Grab a build from the [releases page](../../releases):
 
 | Platform | File |
 |---|---|
+| Android (arm64) | `zitel-autofreq-<version>.apk` |
 | Windows (64-bit) | `zitelautofreq-windows-amd64.exe` |
 | Linux ARM64 (Raspberry Pi, etc.) | `zitelautofreq-linux-arm64` |
 
-Both are statically linked and have no dependencies.
-
-On Linux, make it executable first:
+The desktop binaries are statically linked and have no dependencies. On Linux,
+make it executable first:
 
 ```bash
 chmod +x zitelautofreq-linux-arm64
 ```
+
+## Android app
+
+<img src="logoEdit.png" alt="Zitel" height="28">
+
+The app does the same sweep as the command-line tool, plus a live radio
+readout. Put the phone on the modem's Wi-Fi, pick whether to measure against
+domestic or international servers, and press **Start**.
+
+- **Live signal** — RSRP, SINR and RSRQ, each colour-coded green / amber / red
+  against the usual LTE field-engineering bands, alongside band, EARFCN, PCI,
+  channel width and modulation. It refreshes every two seconds, including
+  during a scan.
+- **Graphical speed readout** while each frequency is measured, then a ranked
+  comparison of every frequency with the winner marked.
+- **Pinned to the modem's Wi-Fi.** Changing frequency drops the modem's uplink
+  for a few seconds; Android reacts by demoting that Wi-Fi and moving traffic
+  to mobile data. The app binds its sockets to the Wi-Fi network so the test
+  keeps measuring the modem — and never spends your mobile data quota.
+- **A failed frequency is skipped, not fatal.** If one candidate cannot be
+  measured the sweep carries on, and on any failure or cancellation the radio
+  is put back on the best frequency measured so far rather than left wherever
+  the sweep stopped.
+
+The APK is around 1 MB, targets arm64 devices, and needs Android 8.0 or newer.
+It is signed with a debug key, so Android will ask you to allow installation
+from an unknown source.
 
 ## Usage
 
@@ -133,7 +163,7 @@ plan, lower `--test-runs` or `--test-duration`.
 
 ## Building from source
 
-Requires Go 1.24 or newer.
+The command-line tool requires Go 1.24 or newer.
 
 ```bash
 # Linux ARM64 (Raspberry Pi)
@@ -141,6 +171,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o zitelautofreq
 
 # Windows 64-bit
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o zitelautofreq-windows-amd64.exe .
+```
+
+The Android app needs a JDK and the Android SDK (API 36 and build-tools). The
+app is pure Kotlin and Jetpack Compose, with no third-party runtime.
+
+```bash
+cd android && ./gradlew assembleRelease
 ```
 
 ## Credits

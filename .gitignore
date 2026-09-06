@@ -1,3 +1,13 @@
 # Build artifacts — published on the releases page, not tracked here.
 zitelautofreq-linux-arm64
 zitelautofreq-windows-amd64.exe
+*.apk
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+.cxx/
