@@ -13,10 +13,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,9 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zitel.autofreq.R
 import com.zitel.autofreq.data.Quality
 import com.zitel.autofreq.data.Signal
 import com.zitel.autofreq.ui.theme.Outline
@@ -54,37 +56,55 @@ fun SignalCard(signal: Signal, connected: Boolean, modifier: Modifier = Modifier
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SignalBars(signal.strengthFraction, accent)
+            SignalBars(if (connected) signal.strengthFraction else 0f, accent)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = if (connected) signal.overall.label() else "Not connected",
+                    text = if (connected) signal.overall.label() else stringResource(R.string.signal_disconnected),
                     color = accent,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = if (connected) "Live signal" else "Join the modem's Wi-Fi",
+                    text = stringResource(if (connected) R.string.signal_live else R.string.signal_join_wifi),
                     color = TextMuted,
-                    fontSize = 12.sp,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (signal.band != null) {
+            if (connected && signal.band != null) {
                 Badge(text = "Band ${signal.band}", color = accent)
             }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Metric("RSRP", signal.rsrp?.let { "$it" }, "dBm", signal.rsrpQuality, Modifier.weight(1f))
-            Metric("SINR", signal.sinr?.let { "$it" }, "dB", signal.sinrQuality, Modifier.weight(1f))
-            Metric("RSRQ", signal.rsrq?.let { "$it" }, "dB", signal.rsrqQuality, Modifier.weight(1f))
+            Metric(
+                name = "RSRP",
+                value = if (connected) signal.rsrp?.toString() else null,
+                unit = "dBm",
+                quality = signal.rsrpQuality,
+                modifier = Modifier.weight(1f),
+            )
+            Metric(
+                name = "SINR",
+                value = if (connected) signal.sinr?.toString() else null,
+                unit = "dB",
+                quality = signal.sinrQuality,
+                modifier = Modifier.weight(1f),
+            )
+            Metric(
+                name = "RSRQ",
+                value = if (connected) signal.rsrq?.toString() else null,
+                unit = "dB",
+                quality = signal.rsrqQuality,
+                modifier = Modifier.weight(1f),
+            )
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Detail("EARFCN", signal.earfcn?.toString(), Modifier.weight(1f))
-            Detail("PCI", signal.pci?.toString(), Modifier.weight(1f))
-            Detail("Width", signal.bandwidth?.let { "$it MHz" }, Modifier.weight(1f))
-            Detail("Mod", signal.dlModulation, Modifier.weight(1f))
+            Detail("EARFCN", if (connected) signal.earfcn?.toString() else null, Modifier.weight(1f))
+            Detail("PCI", if (connected) signal.pci?.toString() else null, Modifier.weight(1f))
+            Detail("Width", if (connected) signal.bandwidth?.let { "$it MHz" } else null, Modifier.weight(1f))
+            Detail("Mod", if (connected) signal.dlModulation else null, Modifier.weight(1f))
         }
     }
 }

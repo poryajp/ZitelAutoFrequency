@@ -5,8 +5,23 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
+
+/** Abstraction over network transport so Wi-Fi pinning can be tested in isolation. */
+interface NetworkTransport {
+    val pinned: Boolean
+    suspend fun awaitWifi(timeoutMillis: Long = 3_000): Boolean
+    fun open(url: URL): HttpURLConnection
+    fun createSocket(): Socket
+    fun release()
+}
 
 /**
  * Opens every connection on the Wi-Fi network rather than whatever Android
@@ -20,20 +35,19 @@ import java.net.URL
  * instead of the modem, spending the user's mobile quota to produce a number
  * that says nothing about the frequency being tested.
  */
-class NetworkSource(context: Context) {
+class NetworkSource(context: Context) : NetworkTransport {
 
     private val manager = context.getSystemService(ConnectivityManager::class.java)
-
-    @Volatile
-    private var wifi: Network? = null
+    private val wifiFlow = MutableStateFlow<Network?>(null)
+    private var registered = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            wifi = network
+            wifiFlow.value = network
         }
 
         override fun onLost(network: Network) {
-            if (wifi == network) wifi = null
+            wifiFlow.compareAndSet(network, null)
         }
     }
 
@@ -45,20 +59,34 @@ class NetworkSource(context: Context) {
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        runCatching { manager.registerNetworkCallback(request, callback) }
+        registered = runCatching { manager.registerNetworkCallback(request, callback) }.isSuccess
     }
 
     /** True once a Wi-Fi network has been found to pin to. */
-    val pinned: Boolean get() = wifi != null
+    override val pinned: Boolean get() = wifiFlow.value != null
 
-    /** Opens a connection bound to the Wi-Fi network when one is available. */
-    fun open(url: URL): HttpURLConnection {
-        val network = wifi
-        val connection = network?.openConnection(url) ?: url.openConnection()
-        return connection as HttpURLConnection
+    /** Waits briefly for a Wi-Fi network to appear before failing fast. */
+    override suspend fun awaitWifi(timeoutMillis: Long): Boolean {
+        if (wifiFlow.value != null) return true
+        return withTimeoutOrNull(timeoutMillis) { wifiFlow.filterNotNull().first() } != null
     }
 
-    fun release() {
-        runCatching { manager.unregisterNetworkCallback(callback) }
+    /** Opens a connection strictly bound to the Wi-Fi network. */
+    override fun open(url: URL): HttpURLConnection {
+        val network = wifiFlow.value ?: throw IOException("Not connected to Wi-Fi")
+        return network.openConnection(url) as HttpURLConnection
+    }
+
+    /** Creates an unconnected socket strictly bound to the Wi-Fi network. */
+    override fun createSocket(): Socket {
+        val network = wifiFlow.value ?: throw IOException("Not connected to Wi-Fi")
+        return network.socketFactory.createSocket()
+    }
+
+    override fun release() {
+        if (registered) {
+            registered = false
+            runCatching { manager.unregisterNetworkCallback(callback) }
+        }
     }
 }

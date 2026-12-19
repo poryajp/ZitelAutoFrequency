@@ -1,14 +1,16 @@
 package com.zitel.autofreq.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 /**
@@ -21,7 +23,7 @@ import kotlin.random.Random
  * The lock is not reentrant, hence the unlocked private helpers.
  */
 class ZitelClient(
-    private val network: NetworkSource,
+    private val network: NetworkTransport,
     private val address: String = DEFAULT_ADDRESS,
 ) {
 
@@ -34,10 +36,16 @@ class ZitelClient(
         private const val CMD_LOCK_ONE_CELL = 162
         private const val CMD_LOGIN = 100
         private const val CMD_CREATE_RANDOM_SALT = 997
+        private const val HEX_DIGITS = "0123456789abcdef"
     }
+
+    private val endpoint: URL by lazy { URI(address).toURL() }
 
     @Volatile
     private var sessionId: String = ""
+
+    private var lastUsername: String = DEFAULT_USERNAME
+    private var lastPassword: String = DEFAULT_PASSWORD
 
     private val lock = Mutex()
 
@@ -48,21 +56,7 @@ class ZitelClient(
         username: String = DEFAULT_USERNAME,
         password: String = DEFAULT_PASSWORD,
     ) = lock.withLock {
-        // The throwaway id used during the handshake stays local, so a
-        // concurrent call never sees a half-established session.
-        val handshake = sha256((Random.nextInt() and 0x7fffffff).toString())
-
-        val salt = post(envelope(CMD_CREATE_RANDOM_SALT, "POST", session = "")).optString("message")
-        if (salt.isEmpty()) throw IOException("modem did not return a salt")
-
-        val body = envelope(CMD_LOGIN, "POST", session = handshake).apply {
-            put("username", username)
-            put("passwd", sha256(salt + md5(password)))
-        }
-
-        val resp = post(body)
-        if (!resp.optBoolean("success")) throw IOException("authentication failed")
-        sessionId = resp.optString("sessionId")
+        loginUnlocked(username, password)
     }
 
     /** Everything GET_LTE_STATUS exposes, as a key/value map. */
@@ -77,15 +71,17 @@ class ZitelClient(
      * GET_LTE_STATUS.
      */
     suspend fun currentCell(): CellInfo = lock.withLock {
-        val resp = post(envelope(CMD_LOCK_ONE_CELL, "QUERY"))
+        val resp = postWithReauth(CMD_LOCK_ONE_CELL, "QUERY")
+        if (!resp.optBoolean("success")) throw IOException("cell query failed")
+
         val locked = resp.optString("lockedStatus") == "1"
 
         var freq = resp.optString("freqPoint")
         var pci = resp.optString("phyCellId")
         if (!locked) {
             val status = statusUnlocked()
-            freq = status["EARFCN/ARFCN"] ?: freq
-            pci = status["Physical CellID"] ?: pci
+            freq = status["EARFCN/ARFCN"]?.takeIf { it.isNotBlank() } ?: freq
+            pci = status["Physical CellID"]?.takeIf { it.isNotBlank() } ?: pci
         }
 
         val frequency = freq.toIntOrNull() ?: throw IOException("bad frequency: $freq")
@@ -95,39 +91,89 @@ class ZitelClient(
 
     /** Locks the radio onto the given EARFCN / cell id pair. */
     suspend fun setFrequency(frequency: Int, cellId: Int): Boolean = lock.withLock {
-        val body = envelope(CMD_LOCK_ONE_CELL, "POST").apply {
+        val resp = postWithReauth(CMD_LOCK_ONE_CELL, "POST") {
             put("freqPoint", frequency)
             put("phyCellId", cellId)
             put("lockedStatus", 1)
         }
-        post(body).optBoolean("success")
+        resp.optBoolean("success")
     }
 
     // --- internals --------------------------------------------------------
 
+    private suspend fun loginUnlocked(username: String, password: String) {
+        // The throwaway id used during the handshake stays local, so a
+        // concurrent call never sees a half-established session.
+        val handshake = sha256((Random.nextInt() and 0x7fffffff).toString())
+
+        val salt = post(envelope(CMD_CREATE_RANDOM_SALT, "POST", session = "")).optString("message")
+        if (salt.isEmpty()) throw IOException("modem did not return a salt")
+
+        val body = envelope(CMD_LOGIN, "POST", session = handshake).apply {
+            put("username", username)
+            put("passwd", sha256(salt + md5(password)))
+        }
+
+        val resp = post(body)
+        if (!resp.optBoolean("success")) throw IOException("authentication failed")
+        val sid = resp.optString("sessionId")
+        if (sid.isEmpty()) throw IOException("modem did not return a session id")
+
+        sessionId = sid
+        lastUsername = username
+        lastPassword = password
+    }
+
+    /**
+     * Executes an authenticated command, transparently re-logging in once if
+     * the modem rejected the current session.
+     */
+    private suspend fun postWithReauth(
+        cmd: Int,
+        method: String,
+        extra: JSONObject.() -> Unit = {},
+    ): JSONObject {
+        val first = post(envelope(cmd, method).apply(extra))
+        if (first.optBoolean("success") || sessionId.isEmpty()) return first
+
+        loginUnlocked(lastUsername, lastPassword)
+        return post(envelope(cmd, method).apply(extra))
+    }
+
     /** Parses the modem's "key@value$key@value..." status blob. */
     private suspend fun statusUnlocked(): Map<String, String> {
-        val message = post(envelope(CMD_GET_LTE_STATUS, "POST")).optString("message")
-        return message.split('$').mapNotNull { item ->
+        val resp = postWithReauth(CMD_GET_LTE_STATUS, "POST")
+        if (!resp.optBoolean("success")) throw IOException("LTE status request failed")
+
+        val message = resp.optString("message")
+        val parsed = message.split('$').mapNotNull { item ->
             val at = item.indexOf('@')
             if (at <= 0) null else item.substring(0, at) to item.substring(at + 1)
         }.toMap()
+        if (parsed.isEmpty()) throw IOException("modem returned empty LTE status")
+        return parsed
     }
 
     private suspend fun post(body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
-        val conn = network.open(URL(address)).apply {
+        val conn = network.open(endpoint).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 8_000
             readTimeout = 12_000
             setRequestProperty("Content-Type", "application/json")
         }
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+            runCatching { conn.disconnect() }
+        }
         try {
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code from modem")
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             JSONObject(text)
         } finally {
-            conn.disconnect()
+            cancelHandle?.dispose()
+            runCatching { conn.disconnect() }
         }
     }
 
@@ -142,8 +188,14 @@ class ZitelClient(
 
     private fun md5(s: String) = hash("MD5", s)
 
-    private fun hash(algorithm: String, s: String): String =
-        MessageDigest.getInstance(algorithm)
-            .digest(s.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+    private fun hash(algorithm: String, s: String): String {
+        val bytes = MessageDigest.getInstance(algorithm).digest(s.toByteArray(Charsets.UTF_8))
+        val out = CharArray(bytes.size * 2)
+        bytes.forEachIndexed { index, b ->
+            val v = b.toInt() and 0xff
+            out[index * 2] = HEX_DIGITS[v ushr 4]
+            out[index * 2 + 1] = HEX_DIGITS[v and 0x0f]
+        }
+        return String(out)
+    }
 }

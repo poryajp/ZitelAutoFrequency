@@ -2,6 +2,7 @@ package com.zitel.autofreq.data
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -9,7 +10,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.InetSocketAddress
-import java.net.Socket
 
 /** Default candidate EARFCN values, matching the desktop tool. */
 val DEFAULT_FREQUENCIES = listOf(42490, 42690, 42890)
@@ -41,27 +41,39 @@ sealed interface ScanEvent {
  * it started.
  */
 class ScanEngine(
+    private val network: NetworkTransport,
     private val client: ZitelClient,
     private val speedTest: SpeedTest,
     private val frequencies: List<Int> = DEFAULT_FREQUENCIES,
     private val runsPerFrequency: Int = 2,
     private val attemptsPerRun: Int = 3,
     private val settleMillis: Long = 5_000,
+    private val waitHost: String = "4.2.2.4",
+    private val waitPort: Int = 53,
+    private val waitTimeoutMillis: Long = 90_000,
+    private val username: String = ZitelClient.DEFAULT_USERNAME,
+    private val password: String = ZitelClient.DEFAULT_PASSWORD,
 ) {
 
     suspend fun run(target: TestTarget, emit: suspend (ScanEvent) -> Unit) {
         val results = mutableListOf<FrequencyResult>()
         var origin: CellInfo? = null
+        var activeFrequency = -1
+        var activeLocked = false
 
         try {
             emit(ScanEvent.Step("Signing in to the modem"))
-            client.login()
+            client.login(username, password)
 
             val current = client.currentCell()
             origin = current
-            emit(ScanEvent.Step("Locked on ${current.frequency} - cell ${current.cellId}"))
+            activeFrequency = current.frequency
+            activeLocked = current.locked
 
-            val candidates = listOf(current.frequency) + frequencies.filter { it != current.frequency }
+            val statusPrefix = if (current.locked) "Locked on" else "Connected to"
+            emit(ScanEvent.Step("$statusPrefix ${current.frequency} - cell ${current.cellId}"))
+
+            val candidates = (listOf(current.frequency) + frequencies).distinct()
 
             candidates.forEachIndexed { index, frequency ->
                 if (frequency != current.frequency) {
@@ -70,6 +82,8 @@ class ScanEngine(
                         emit(ScanEvent.Skipped(frequency, "the modem refused it"))
                         return@forEachIndexed
                     }
+                    activeFrequency = frequency
+                    activeLocked = true
 
                     emit(ScanEvent.Reconnecting(frequency))
                     if (!awaitInternet()) {
@@ -97,17 +111,32 @@ class ScanEngine(
             val best = results.maxByOrNull { it.mbps }
                 ?: throw IOException("no frequency could be measured")
 
-            emit(ScanEvent.Step("Applying ${best.frequency}"))
-            client.setFrequency(best.frequency, current.cellId)
-            awaitInternet()
+            if (activeFrequency != best.frequency || !activeLocked) {
+                emit(ScanEvent.Step("Applying ${best.frequency}"))
+                if (!client.setFrequency(best.frequency, current.cellId)) {
+                    throw IOException("modem refused to lock on ${best.frequency}")
+                }
+                activeFrequency = best.frequency
+                activeLocked = true
+
+                emit(ScanEvent.Reconnecting(best.frequency))
+                if (!awaitInternet()) {
+                    throw IOException("connection did not return after locking on ${best.frequency}")
+                }
+            }
+
             emit(ScanEvent.Done(best, results.sortedByDescending { it.mbps }))
         } catch (e: CancellationException) {
             // Cancelling still has to hand the radio back in a good state, and
             // the surrounding scope is already cancelled, hence NonCancellable.
-            withContext(NonCancellable) { restore(results, origin) }
+            withContext(NonCancellable) {
+                withTimeoutOrNull(12_000) {
+                    restore(results, origin, activeFrequency, activeLocked, waitForLink = false)
+                }
+            }
             throw e
         } catch (e: Exception) {
-            restore(results, origin)
+            restore(results, origin, activeFrequency, activeLocked, waitForLink = false)
             emit(ScanEvent.Failed(e.message ?: e.javaClass.simpleName))
         }
     }
@@ -149,30 +178,50 @@ class ScanEngine(
                     }
                 }
             }
+            // If Run 1 failed every attempt, don't waste another cycle on Run 2.
+            if (run == 0 && best == null) return null
         }
         return best
     }
 
     /** Parks the radio on the best frequency measured so far, or where it started. */
-    private suspend fun restore(results: List<FrequencyResult>, origin: CellInfo?) {
+    private suspend fun restore(
+        results: List<FrequencyResult>,
+        origin: CellInfo?,
+        activeFrequency: Int,
+        activeLocked: Boolean,
+        waitForLink: Boolean,
+    ) {
         val cell = origin ?: return
-        val target = results.maxByOrNull { it.mbps }?.frequency ?: cell.frequency
+        val targetFreq = results.maxByOrNull { it.mbps }?.frequency ?: cell.frequency
+        if (targetFreq == activeFrequency && activeLocked) return
+        if (targetFreq == cell.frequency && activeFrequency == cell.frequency && !cell.locked) return
+
         runCatching {
-            client.setFrequency(target, cell.cellId)
-            awaitInternet()
+            if (client.setFrequency(targetFreq, cell.cellId) && waitForLink) {
+                awaitInternet()
+            }
         }
     }
 
     /**
-     * Waits until a TCP handshake succeeds, i.e. the link is carrying traffic
-     * again. The connect is blocking, so it must stay off the main thread.
+     * Waits until a TCP handshake succeeds over the pinned Wi-Fi network, i.e.
+     * the modem's link is carrying traffic again.
      */
-    private suspend fun awaitInternet(host: String = "4.2.2.4", port: Int = 53): Boolean =
-        withTimeoutOrNull(90_000) {
+    private suspend fun awaitInternet(): Boolean =
+        withTimeoutOrNull(waitTimeoutMillis) {
             withContext(Dispatchers.IO) {
                 while (isActive) {
                     val up = runCatching {
-                        Socket().use { it.connect(InetSocketAddress(host, port), 2_000) }
+                        val socket = network.createSocket()
+                        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+                            runCatching { socket.close() }
+                        }
+                        try {
+                            socket.use { it.connect(InetSocketAddress(waitHost, waitPort), 2_000) }
+                        } finally {
+                            cancelHandle?.dispose()
+                        }
                     }.isSuccess
                     if (up) return@withContext true
                     delay(1_000)

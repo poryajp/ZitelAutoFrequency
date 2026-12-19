@@ -1,4 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Zitel Auto Freq</string>
+    <string name="home_title">Auto Frequency</string>
+    <string name="home_subtitle">Find the fastest band and lock your modem onto it.</string>
+    <string name="modem_online">Modem online</string>
+    <string name="modem_offline">Offline</string>
+    <string name="settings_button">Settings</string>
+    <string name="speed_test_target">SPEED TEST TARGET</string>
+    <string name="start_button">START</string>
+    <string name="offline_notice">Can\'t reach the modem at %1$s. Connect this phone to the modem\'s Wi-Fi.</string>
+    <string name="scan_notice">Testing switches frequencies, so your connection drops for a few seconds each time. Takes about a minute.</string>
+
+    <string name="settings_title">Modem Settings</string>
+    <string name="settings_address">Modem API URL</string>
+    <string name="settings_username">Username</string>
+    <string name="settings_password">Password</string>
+    <string name="settings_frequencies">Candidate EARFCNs (comma-separated)</string>
+    <string name="settings_invalid_url">Enter a valid http:// or https:// modem URL.</string>
+    <string name="settings_invalid_creds">Username and password cannot be empty.</string>
+    <string name="settings_invalid_freqs">Enter at least one positive EARFCN number.</string>
+    <string name="settings_reset">Reset</string>
+    <string name="settings_cancel">Cancel</string>
+    <string name="settings_save">Save</string>
+
+    <string name="cancel_button">CANCEL</string>
+    <string name="cancelling_button">CANCELLING...</string>
+    <string name="done_button">DONE</string>
+    <string name="cancel_dialog_title">Cancel scan?</string>
+    <string name="cancel_dialog_message">The modem will be restored to the best frequency measured so far (or its starting frequency).</string>
+    <string name="cancel_dialog_keep">Keep running</string>
+    <string name="cancel_dialog_confirm">Cancel scan</string>
+
+    <string name="results_heading">RESULTS</string>
+    <string name="skipped_heading">SKIPPED</string>
+    <string name="fastest_badge">FASTEST</string>
+    <string name="start_badge">START</string>
+    <string name="error_heading">Something went wrong</string>
+
+    <string name="signal_live">Live signal</string>
+    <string name="signal_disconnected">Not connected</string>
+    <string name="signal_join_wifi">Join the modem\'s Wi-Fi</string>
 </resources>

@@ -94,8 +94,7 @@ fun SpeedGauge(
                 // Locale.US keeps the readout in Latin digits regardless of
                 // the phone's language, since the UI is English throughout.
                 text = if (mbps <= 0) "--" else String.format(Locale.US, "%.1f", mbps),
-                fontSize = 54.sp,
-                fontWeight = FontWeight.Light,
+                style = MaterialTheme.typography.displayLarge,
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
@@ -107,7 +106,7 @@ fun SpeedGauge(
             )
             Text(
                 text = caption,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
             )
         }

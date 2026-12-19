@@ -4,9 +4,6 @@
     <color name="ic_launcher_background">#FF04121A</color>
 
     <style name="Theme.ZitelAutoFreq" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">@color/black</item>
-        <item name="android:navigationBarColor">@color/black</item>
         <item name="android:windowBackground">@color/black</item>
-        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

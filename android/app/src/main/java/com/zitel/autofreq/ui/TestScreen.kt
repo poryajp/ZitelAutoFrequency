@@ -1,5 +1,6 @@
 package com.zitel.autofreq.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -22,22 +23,30 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zitel.autofreq.Phase
+import com.zitel.autofreq.R
 import com.zitel.autofreq.UiState
 import com.zitel.autofreq.data.FrequencyResult
 import com.zitel.autofreq.ui.components.SignalCard
@@ -62,12 +71,20 @@ fun TestScreen(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var showCancelDialog by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = true) {
+        when (state.phase) {
+            Phase.RUNNING -> showCancelDialog = true
+            Phase.CANCELLING -> Unit
+            Phase.DONE, Phase.FAILED -> onDone()
+            Phase.IDLE -> Unit
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(0f to Color(0xFF071119), 0.5f to Ink, 1f to Ink),
-            )
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(top = 24.dp, bottom = 32.dp),
@@ -106,38 +123,89 @@ fun TestScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) {
-                Text("CANCEL", color = TextMuted, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                Text(
+                    text = stringResource(R.string.cancel_button),
+                    color = TextMuted,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
 
-            else -> Button(
+            Phase.CANCELLING, Phase.IDLE -> OutlinedButton(
+                onClick = {},
+                enabled = false,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.cancelling_button),
+                    color = TextMuted,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+
+            Phase.DONE, Phase.FAILED -> Button(
                 onClick = onDone,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = ZitelCyan, contentColor = Ink),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) {
-                Text("DONE", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text(
+                    text = stringResource(R.string.done_button),
+                    style = MaterialTheme.typography.labelLarge,
+                    letterSpacing = 2.sp,
+                )
             }
         }
+    }
+
+    if (showCancelDialog && state.phase == Phase.RUNNING) {
+        AlertDialog(
+            onDismissRequest = { showCancelDialog = false },
+            containerColor = Surface1,
+            titleContentColor = TextPrimary,
+            textContentColor = TextMuted,
+            title = { Text(stringResource(R.string.cancel_dialog_title)) },
+            text = { Text(stringResource(R.string.cancel_dialog_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCancelDialog = false
+                    onCancel()
+                }) {
+                    Text(stringResource(R.string.cancel_dialog_confirm), color = Bad)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelDialog = false }) {
+                    Text(stringResource(R.string.cancel_dialog_keep), color = ZitelCyan)
+                }
+            },
+        )
     }
 }
 
 private fun gaugeCaption(state: UiState): String = when {
     state.phase == Phase.DONE -> "best of ${state.results.size} frequencies"
+    state.phase == Phase.CANCELLING -> "restoring"
     state.reconnecting -> "reconnecting"
     state.currentFrequency != null -> "EARFCN ${state.currentFrequency}"
-    else -> state.target.label.lowercase() + " target"
+    else -> state.target.label.lowercase(Locale.ROOT) + " target"
 }
 
 @Composable
 private fun StatusLine(state: UiState) {
-    val pulse = rememberInfiniteTransition(label = "pulse")
-    val alpha by pulse.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulseAlpha",
-    )
-    val running = state.phase == Phase.RUNNING
+    val active = state.phase == Phase.RUNNING || state.phase == Phase.CANCELLING
+    val alpha = if (active) {
+        val pulse = rememberInfiniteTransition(label = "pulse")
+        val animated by pulse.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "pulseAlpha",
+        )
+        animated
+    } else {
+        1f
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -147,18 +215,24 @@ private fun StatusLine(state: UiState) {
         Box(
             Modifier
                 .size(8.dp)
-                .alpha(if (running) alpha else 1f)
+                .alpha(alpha)
                 .clip(CircleShape)
                 .background(
                     when (state.phase) {
                         Phase.DONE -> Good
                         Phase.FAILED -> Bad
+                        Phase.CANCELLING -> Fair
                         else -> ZitelCyan
                     },
                 ),
         )
         Spacer(Modifier.width(10.dp))
-        Text(state.status, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = state.status,
+            color = TextPrimary,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -179,10 +253,14 @@ private fun RunProgress(state: UiState) {
                     "Preparing"
                 },
                 color = TextMuted,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.bodySmall,
             )
             if (state.runs > 0) {
-                Text("Run ${state.run}/${state.runs}", color = TextMuted, fontSize = 12.sp)
+                Text(
+                    text = "Run ${state.run}/${state.runs}",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
         Box(
@@ -205,7 +283,8 @@ private fun RunProgress(state: UiState) {
 
 @Composable
 private fun ResultsCard(results: List<FrequencyResult>, bestFrequency: Int?) {
-    val peak = results.maxOfOrNull { it.mbps }?.coerceAtLeast(0.1) ?: 0.1
+    val sorted = remember(results) { results.sortedByDescending { it.mbps } }
+    val peak = remember(sorted) { sorted.maxOfOrNull { it.mbps }?.coerceAtLeast(0.1) ?: 0.1 }
 
     Column(
         modifier = Modifier
@@ -217,14 +296,13 @@ private fun ResultsCard(results: List<FrequencyResult>, bestFrequency: Int?) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
-            "RESULTS",
+            text = stringResource(R.string.results_heading),
             color = TextMuted,
-            fontSize = 11.sp,
+            style = MaterialTheme.typography.labelSmall,
             letterSpacing = 1.4.sp,
-            fontWeight = FontWeight.Medium,
         )
 
-        results.sortedByDescending { it.mbps }.forEach { result ->
+        sorted.forEach { result ->
             val isBest = result.frequency == bestFrequency
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
@@ -241,7 +319,7 @@ private fun ResultsCard(results: List<FrequencyResult>, bestFrequency: Int?) {
                         if (isBest) {
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "FASTEST",
+                                text = stringResource(R.string.fastest_badge),
                                 color = Ink,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
@@ -249,6 +327,20 @@ private fun ResultsCard(results: List<FrequencyResult>, bestFrequency: Int?) {
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(ZitelCyan)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (result.isCurrent) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.start_badge),
+                                color = TextMuted,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 0.8.sp,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Surface2)
                                     .padding(horizontal = 7.dp, vertical = 2.dp),
                             )
                         }
@@ -298,14 +390,13 @@ private fun SkippedCard(entries: List<String>) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            "SKIPPED",
+            text = stringResource(R.string.skipped_heading),
             color = TextMuted,
-            fontSize = 11.sp,
+            style = MaterialTheme.typography.labelSmall,
             letterSpacing = 1.4.sp,
-            fontWeight = FontWeight.Medium,
         )
         entries.forEach { entry ->
-            Text(entry, color = Fair, fontSize = 12.sp)
+            Text(entry, color = Fair, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -321,7 +412,12 @@ private fun ErrorCard(message: String) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("Something went wrong", color = Bad, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-        Text(message, color = TextMuted, fontSize = 12.sp)
+        Text(
+            text = stringResource(R.string.error_heading),
+            color = Bad,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(message, color = TextMuted, style = MaterialTheme.typography.bodySmall)
     }
 }
