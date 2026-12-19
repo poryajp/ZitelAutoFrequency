@@ -40,6 +40,7 @@ data class UiState(
     val liveMbps: Double = 0.0,
     val progress: Float = 0f,
     val status: String = "Ready",
+    val serverHost: String? = null,
     val currentFrequency: Int? = null,
     val frequencyIndex: Int = 0,
     val frequencyCount: Int = 0,
@@ -56,6 +57,7 @@ data class UiState(
         liveMbps = 0.0,
         progress = 0f,
         status = "Ready",
+        serverHost = null,
         currentFrequency = null,
         frequencyIndex = 0,
         frequencyCount = 0,
@@ -169,6 +171,7 @@ class MainViewModel(
         _state.update {
             it.copy(
                 phase = Phase.RUNNING,
+                serverHost = null,
                 currentFrequency = null,
                 frequencyIndex = 0,
                 frequencyCount = 0,
@@ -228,6 +231,9 @@ class MainViewModel(
             when (event) {
                 is ScanEvent.Step ->
                     state.copy(status = event.text, reconnecting = false)
+
+                is ScanEvent.SourceSelected ->
+                    state.copy(serverHost = event.host)
 
                 is ScanEvent.Measuring -> state.copy(
                     status = "Testing ${event.frequency}",

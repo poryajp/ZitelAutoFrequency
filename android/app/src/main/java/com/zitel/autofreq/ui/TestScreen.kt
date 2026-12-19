@@ -207,32 +207,46 @@ private fun StatusLine(state: UiState) {
         1f
     }
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .alpha(alpha)
-                .clip(CircleShape)
-                .background(
-                    when (state.phase) {
-                        Phase.DONE -> Good
-                        Phase.FAILED -> Bad
-                        Phase.CANCELLING -> Fair
-                        else -> ZitelCyan
-                    },
-                ),
-        )
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = state.status,
-            color = TextPrimary,
-            style = MaterialTheme.typography.titleMedium,
-            textAlign = TextAlign.Center,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .alpha(alpha)
+                    .clip(CircleShape)
+                    .background(
+                        when (state.phase) {
+                            Phase.DONE -> Good
+                            Phase.FAILED -> Bad
+                            Phase.CANCELLING -> Fair
+                            else -> ZitelCyan
+                        },
+                    ),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = state.status,
+                color = TextPrimary,
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+            )
+        }
+        state.serverHost?.let { host ->
+            Text(
+                text = "Server: $host",
+                color = TextMuted,
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 

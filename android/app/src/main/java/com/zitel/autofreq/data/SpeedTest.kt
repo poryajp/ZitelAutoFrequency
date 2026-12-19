@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicLong
  * frequency change, setup can take seconds — charging that to the window
  * would penalise every candidate frequency against the one already running.
  *
+ * Callers should call [selectSource] once per scan and pass the returned URL
+ * to [measureUrl] for every frequency so a transient blip cannot silently
+ * switch to a different server mid-scan.
+ *
  * Nothing is written to storage; bytes are counted and discarded.
  */
 class SpeedTest(
@@ -35,38 +39,128 @@ class SpeedTest(
     private val setupTimeoutMillis: Long = 30_000,
 ) {
 
-    @Volatile
-    private var lastWorkingUrl: String? = null
+    private class HttpStatusException(val code: Int, host: String) :
+        IOException("HTTP $code from $host")
 
     /**
-     * Aggregate download rate in megabits per second. Sources are tried in
-     * order (starting with whichever worked most recently) until one serves
-     * every connection.
+     * Checks candidate URLs in strict priority order (primary first) and
+     * returns the first URL that accepts all concurrent connections and
+     * streams data. Retries a transient non-4xx error once before moving on
+     * to the fallback URL.
+     */
+    suspend fun selectSource(urls: List<String>): String {
+        if (urls.isEmpty()) throw IOException("no speed test source configured")
+
+        var lastError: Exception? = null
+        for (url in urls) {
+            for (attempt in 0..1) {
+                try {
+                    probeOne(url)
+                    return url
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: HttpStatusException) {
+                    lastError = e
+                    if (e.code in 400..499) break
+                    if (attempt == 0) delay(1_000)
+                } catch (e: Exception) {
+                    lastError = e
+                    if (attempt == 0) delay(1_000)
+                }
+            }
+        }
+        throw lastError ?: IOException("no speed test source reachable")
+    }
+
+    /**
+     * Measures download rate in megabits per second against a single locked
+     * URL. Never falls back to another server.
+     */
+    suspend fun measureUrl(
+        url: String,
+        onProgress: suspend (mbps: Double, fraction: Float) -> Unit = { _, _ -> },
+    ): Double = measureOne(url, onProgress)
+
+    /**
+     * Convenience wrapper that selects a working source and measures against it.
      */
     suspend fun measure(
         urls: List<String>,
         onProgress: suspend (mbps: Double, fraction: Float) -> Unit = { _, _ -> },
-    ): Double {
-        val sticky = lastWorkingUrl
-        val ordered = if (sticky != null && sticky in urls) {
-            listOf(sticky) + urls.filter { it != sticky }
-        } else {
-            urls
+    ): Double = measureOne(selectSource(urls), onProgress)
+
+    private suspend fun probeOne(url: String) = coroutineScope {
+        val parsedUrl = URI(url).toURL()
+        val remaining = AtomicLong(connections.toLong())
+        val open = CompletableDeferred<Unit>()
+        val probeDone = AtomicBoolean(false)
+        val activeConns = CopyOnWriteArrayList<HttpURLConnection>()
+
+        fun closeAll() {
+            activeConns.forEach { runCatching { it.disconnect() } }
         }
 
-        var lastError: Exception? = null
-        for (url in ordered) {
-            try {
-                val mbps = measureOne(url, onProgress)
-                lastWorkingUrl = url
-                return mbps
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
+        val scopeCancel = coroutineContext[Job]?.invokeOnCompletion { closeAll() }
+
+        val workers = (1..connections).map {
+            async(Dispatchers.IO) {
+                if (!isActive) return@async
+                val conn = network.open(parsedUrl).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 8_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                activeConns.add(conn)
+                if (!isActive || probeDone.get()) {
+                    activeConns.remove(conn)
+                    runCatching { conn.disconnect() }
+                    return@async
+                }
+
+                try {
+                    val code = conn.responseCode
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        throw HttpStatusException(code, parsedUrl.host)
+                    }
+
+                    // Hold all connections open together to verify concurrency.
+                    if (remaining.decrementAndGet() == 0L) {
+                        open.complete(Unit)
+                    }
+                    open.await()
+
+                    val buffer = ByteArray(16 * 1024)
+                    conn.inputStream.use { stream ->
+                        val read = stream.read(buffer)
+                        if (read <= 0) {
+                            throw IOException("no data received from ${parsedUrl.host}")
+                        }
+                    }
+                } finally {
+                    activeConns.remove(conn)
+                    runCatching { conn.disconnect() }
+                }
             }
         }
-        throw lastError ?: IOException("no speed test source configured")
+
+        val setupGuard = launch {
+            delay(setupTimeoutMillis)
+            if (!open.isCompleted) {
+                closeAll()
+                throw IOException("timed out probing ${parsedUrl.host}")
+            }
+        }
+
+        try {
+            workers.awaitAll()
+            probeDone.set(true)
+        } finally {
+            setupGuard.cancel()
+            probeDone.set(true)
+            closeAll()
+            scopeCancel?.dispose()
+        }
     }
 
     private suspend fun measureOne(
@@ -108,8 +202,9 @@ class SpeedTest(
                 }
 
                 try {
-                    if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                        throw IOException("HTTP ${conn.responseCode} from ${parsedUrl.host}")
+                    val code = conn.responseCode
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        throw HttpStatusException(code, parsedUrl.host)
                     }
 
                     // The last connection to become ready starts the clock and

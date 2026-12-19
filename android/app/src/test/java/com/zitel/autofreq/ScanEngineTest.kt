@@ -18,8 +18,8 @@ import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class ScanEngineTest {
 
@@ -164,6 +164,94 @@ class ScanEngineTest {
         }
         job.join()
         assertEquals(emptyList<Int>(), setCalls)
+    }
+
+    @Test
+    fun `transient failure on run 2 retries locked primary and never touches fallback`() = runBlocking {
+        val network = FakeNetworkTransport()
+        val client = ZitelClient(network, address)
+        val primaryHits = AtomicInteger(0)
+        val fallbackHits = AtomicInteger(0)
+
+        val dualServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            executor = Executors.newCachedThreadPool()
+            createContext("/primary") { ex ->
+                val hit = primaryHits.incrementAndGet()
+                // Hit 1 = probe, Hit 2 = run 1, Hit 3 = transient 503 on run 2, Hit 4+ = retry succeeds
+                if (hit == 3) {
+                    ex.sendResponseHeaders(503, -1)
+                    ex.close()
+                    return@createContext
+                }
+                ex.sendResponseHeaders(200, 0)
+                val buf = ByteArray(16 * 1024) { 1 }
+                try {
+                    ex.responseBody.use { out ->
+                        repeat(100) {
+                            out.write(buf)
+                            out.flush()
+                            Thread.sleep(10)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            createContext("/fallback") { ex ->
+                fallbackHits.incrementAndGet()
+                ex.sendResponseHeaders(200, 0)
+                val buf = ByteArray(16 * 1024) { 2 }
+                try {
+                    ex.responseBody.use { out ->
+                        repeat(100) {
+                            out.write(buf)
+                            out.flush()
+                            Thread.sleep(10)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            start()
+        }
+
+        try {
+            refuseFinalApply = false
+            initialLocked = "1"
+            currentFreq = 42490
+            val engine = ScanEngine(
+                network = network,
+                client = client,
+                speedTest = SpeedTest(network, connections = 1, windowMillis = 300),
+                frequencies = emptyList(),
+                runsPerFrequency = 2,
+                attemptsPerRun = 3,
+                settleMillis = 10,
+                waitHost = "127.0.0.1",
+                waitPort = pingSocket.localPort,
+            )
+
+            val events = mutableListOf<ScanEvent>()
+            val targetField = TestTarget::class.java.getDeclaredField("urls")
+            targetField.isAccessible = true
+            val originalUrls = TestTarget.EXTERNAL.urls
+            val port = dualServer.address.port
+            targetField.set(
+                TestTarget.EXTERNAL,
+                listOf("http://127.0.0.1:$port/primary", "http://127.0.0.1:$port/fallback"),
+            )
+            try {
+                engine.run(TestTarget.EXTERNAL) { events += it }
+            } finally {
+                targetField.set(TestTarget.EXTERNAL, originalUrls)
+            }
+
+            assertEquals("Fallback mirror must never be touched mid-scan", 0, fallbackHits.get())
+            assertTrue("Expected SourceSelected event", events.any { it is ScanEvent.SourceSelected })
+            assertTrue("Expected Done event", events.any { it is ScanEvent.Done })
+            assertTrue("Expected retry on primary", primaryHits.get() >= 4)
+        } finally {
+            dualServer.stop(0)
+        }
     }
 
     private fun startSpeedServer(): HttpServer =

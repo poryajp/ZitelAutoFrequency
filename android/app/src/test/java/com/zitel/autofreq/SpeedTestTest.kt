@@ -17,7 +17,8 @@ class SpeedTestTest {
 
     private lateinit var server: HttpServer
     private lateinit var baseUrl: String
-    private val goodHits = AtomicInteger(0)
+    private val primaryHits = AtomicInteger(0)
+    private val fallbackHits = AtomicInteger(0)
     private val rateLimitedHits = AtomicInteger(0)
 
     @Before
@@ -25,8 +26,8 @@ class SpeedTestTest {
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.executor = Executors.newCachedThreadPool()
 
-        server.createContext("/stream") { ex ->
-            goodHits.incrementAndGet()
+        server.createContext("/primary") { ex ->
+            primaryHits.incrementAndGet()
             ex.sendResponseHeaders(200, 0)
             val chunk = ByteArray(16 * 1024) { 0x5A }
             try {
@@ -38,7 +39,23 @@ class SpeedTestTest {
                     }
                 }
             } catch (_: Exception) {
-                // Client disconnected at window end.
+                // Client disconnected at window end or probe end.
+            }
+        }
+
+        server.createContext("/fallback") { ex ->
+            fallbackHits.incrementAndGet()
+            ex.sendResponseHeaders(200, 0)
+            val chunk = ByteArray(16 * 1024) { 0x3C }
+            try {
+                ex.responseBody.use { out ->
+                    repeat(200) {
+                        out.write(chunk)
+                        out.flush()
+                        Thread.sleep(15)
+                    }
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -64,7 +81,7 @@ class SpeedTestTest {
     }
 
     @Test
-    fun `rejects early EOF and 429 then remembers sticky working URL`() = runBlocking {
+    fun `selectSource picks primary and never touches fallback`() = runBlocking {
         val speedTest = SpeedTest(
             network = FakeNetworkTransport(),
             connections = 2,
@@ -72,27 +89,46 @@ class SpeedTestTest {
             setupTimeoutMillis = 5_000,
         )
 
-        val first = speedTest.measure(listOf("$baseUrl/429", "$baseUrl/stream"))
-        assertTrue("Expected positive Mbps, got $first", first > 0.0)
-        val hitsBeforeSticky = rateLimitedHits.get()
-        assertTrue(hitsBeforeSticky > 0)
-
-        // Second call should try /stream first (sticky) and not hit /429 again.
-        val second = speedTest.measure(listOf("$baseUrl/429", "$baseUrl/stream"))
-        assertTrue(second > 0.0)
-        assertEquals(hitsBeforeSticky, rateLimitedHits.get())
+        val selected = speedTest.selectSource(listOf("$baseUrl/primary", "$baseUrl/fallback"))
+        assertEquals("$baseUrl/primary", selected)
+        assertTrue(primaryHits.get() >= 2)
+        assertEquals(0, fallbackHits.get())
     }
 
-    @Test(expected = IOException::class)
-    fun `early EOF 200 OK page is rejected`() {
-        runBlocking {
-            val speedTest = SpeedTest(
-                network = FakeNetworkTransport(),
-                connections = 2,
-                windowMillis = 400,
-                setupTimeoutMillis = 5_000,
-            )
-            speedTest.measure(listOf("$baseUrl/early-eof"))
+    @Test
+    fun `selectSource falls back immediately on HTTP 429`() = runBlocking {
+        val speedTest = SpeedTest(
+            network = FakeNetworkTransport(),
+            connections = 2,
+            windowMillis = 400,
+            setupTimeoutMillis = 5_000,
+        )
+
+        val selected = speedTest.selectSource(listOf("$baseUrl/429", "$baseUrl/fallback"))
+        assertEquals("$baseUrl/fallback", selected)
+        assertTrue(rateLimitedHits.get() > 0)
+        // Definitive 4xx should not trigger a second probe cycle.
+        assertTrue(rateLimitedHits.get() <= 2)
+    }
+
+    @Test
+    fun `measureUrl returns positive rate and rejects early EOF`() = runBlocking {
+        val speedTest = SpeedTest(
+            network = FakeNetworkTransport(),
+            connections = 2,
+            windowMillis = 400,
+            setupTimeoutMillis = 5_000,
+        )
+
+        val mbps = speedTest.measureUrl("$baseUrl/primary")
+        assertTrue("Expected positive Mbps, got $mbps", mbps > 0.0)
+
+        var threw = false
+        try {
+            speedTest.measureUrl("$baseUrl/early-eof")
+        } catch (_: IOException) {
+            threw = true
         }
+        assertTrue("Expected IOException on early EOF", threw)
     }
 }

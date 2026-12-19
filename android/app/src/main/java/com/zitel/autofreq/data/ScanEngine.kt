@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.URI
 
 /** Default candidate EARFCN values, matching the desktop tool. */
 val DEFAULT_FREQUENCIES = listOf(42490, 42690, 42890)
@@ -17,6 +18,7 @@ val DEFAULT_FREQUENCIES = listOf(42490, 42690, 42890)
 /** What the scan is doing right now, for the UI to render. */
 sealed interface ScanEvent {
     data class Step(val text: String) : ScanEvent
+    data class SourceSelected(val host: String) : ScanEvent
     data class Measuring(val frequency: Int, val index: Int, val count: Int, val run: Int, val runs: Int) : ScanEvent
     data class Live(val mbps: Double, val fraction: Float) : ScanEvent
     data class Scored(val result: FrequencyResult) : ScanEvent
@@ -74,6 +76,7 @@ class ScanEngine(
             emit(ScanEvent.Step("$statusPrefix ${current.frequency} - cell ${current.cellId}"))
 
             val candidates = (listOf(current.frequency) + frequencies).distinct()
+            var lockedUrl: String? = null
 
             candidates.forEachIndexed { index, frequency ->
                 if (frequency != current.frequency) {
@@ -97,7 +100,26 @@ class ScanEngine(
                     delay(settleMillis)
                 }
 
-                val score = measure(frequency, index + 1, candidates.size, target, emit)
+                // Lock onto one working server per scan so a transient blip
+                // never switches to a fallback mirror mid-scan and skews comparisons.
+                val sourceUrl = lockedUrl ?: run {
+                    emit(ScanEvent.Step("Checking test server"))
+                    try {
+                        val selected = speedTest.selectSource(target.urls)
+                        val host = runCatching { URI(selected).host }.getOrNull() ?: selected
+                        lockedUrl = selected
+                        emit(ScanEvent.SourceSelected(host))
+                        selected
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val reason = e.message ?: e.javaClass.simpleName
+                        emit(ScanEvent.Skipped(frequency, "no test server reachable: $reason"))
+                        return@forEachIndexed
+                    }
+                }
+
+                val score = measure(frequency, index + 1, candidates.size, sourceUrl, emit)
                 if (score == null) {
                     emit(ScanEvent.Skipped(frequency, "the speed test kept failing"))
                     return@forEachIndexed
@@ -150,7 +172,7 @@ class ScanEngine(
         frequency: Int,
         index: Int,
         count: Int,
-        target: TestTarget,
+        sourceUrl: String,
         emit: suspend (ScanEvent) -> Unit,
     ): Double? {
         var best: Double? = null
@@ -161,7 +183,7 @@ class ScanEngine(
                 attempt++
                 emit(ScanEvent.Measuring(frequency, index, count, run + 1, runsPerFrequency))
                 try {
-                    val mbps = speedTest.measure(target.urls) { live, fraction ->
+                    val mbps = speedTest.measureUrl(sourceUrl) { live, fraction ->
                         emit(ScanEvent.Live(live, fraction))
                     }
                     if (best == null || mbps > best!!) best = mbps
